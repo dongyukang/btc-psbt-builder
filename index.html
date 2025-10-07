@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Bitcoin PSBT Builder (Testnet)</title>
+  <style>
+    body { font-family: sans-serif; max-width: 800px; margin: auto; padding: 1rem; }
+    textarea, input, button { width: 100%; margin-top: 0.5rem; }
+    /* NEW override – insert right below the rule above */
+    input[type="checkbox"] {
+      width:auto;          /* let it size naturally */
+      margin-top:0;        /* align with text baseline */
+      vertical-align:middle;
+    }
+    section { margin-bottom: 2rem; }
+    .psbt-upload { margin-bottom: 1rem; }
+    pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; }
+    input {
+      padding: 0.3rem;
+      font-size: 0.95rem;
+    }
+    button {
+      padding: 0.3rem;
+    }
+    .sortable-ghost {
+      opacity: 0.4;
+      background: #ddd;
+    }
+    input:invalid {
+      border-color: red;
+    }
+    input {
+      border: 1px solid #ccc;
+      transition: border-color 0.2s;
+    }
+    .row        { display:flex; gap:0.5rem; width:100%; }
+    .row .grow  { flex:1; }          /* stretches to fill */
+    button.remove { width:50px; flex:0 0 50px; }  /* fixed‑width delete */
+    /* space below the output button without affecting checkbox alignment */
+    #addOutputButton { margin-bottom: 0.8rem; }
+    .checkbox-row {
+      display:flex;
+      align-items:center;
+      gap:0.4rem;
+      margin-top:0.8rem;     /* breathing space */
+    }
+
+
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+</head>
+<body>
+  <h1>Bitcoin PSBT Builder</h1>
+  <label for="network">Select Network:</label>
+  <select id="network">
+    <option value="mainnet">Mainnet</option>
+    <option value="testnet">Testnet4</option>
+    <option value="regtest">Regtest</option>
+  </select>
+  <section>
+    <h2>1. Create PSBT</h2>
+
+    <div>
+      <h3>Inputs (UTXOs)</h3>
+      <div id="utxoContainer"></div>
+      <button type="button" id="addInputButton">+ Add Input</button>
+    </div>
+
+    <div>
+      <h3>Outputs</h3>
+      <div id="outputContainer"></div>
+      <button type="button" id="addOutputButton">+ Add Output</button>
+    </div>
+
+    <div class="checkbox-row">
+      <input type="checkbox" id="includeChange" checked>
+      <label for="includeChange" style="margin:0;">Add change output</label>
+    </div>
+
+    <div class="checkbox-row">
+      <input type="checkbox" id="includeOpReturn">
+      <label for="includeOpReturn" style="margin:0;">Add OP_RETURN message</label>
+    </div>
+
+    <div id="opReturnGroup" style="display: none;">
+      <label>OP_RETURN Message (text or hex)</label>
+      <input type="text" id="opReturnMessage" placeholder="Enter text or hex (prefix with 0x)">
+      <div style="font-size: 0.85rem; color: #666; margin-top: 0.3rem;">
+        Max 80 bytes. Text will be converted to hex automatically.
+      </div>
+    </div>
+
+    <div id="feeRateGroup">
+      <label>Fee Rate (sat/vB)</label>
+      <input type="number" id="feeRate" placeholder="e.g. 10">
+    </div>
+
+    <!-- Balance tracker -->
+    <div id="balanceTracker" style="margin-top:0.8rem;padding:0.8rem;background:#f9f9f9;border:1px solid #ddd;border-radius:4px;">
+      <div style="font-weight:bold;margin-bottom:0.5rem;">Balance Summary</div>
+      <div style="display:flex;flex-direction:column;gap:0.3rem;font-size:0.9rem;">
+        <div style="display:flex;justify-content:space-between;">
+          <span>Total Inputs:</span>
+          <span id="totalInputs" style="font-weight:bold;">0 sats</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;">
+          <span>Total Outputs:</span>
+          <span id="totalOutputs" style="font-weight:bold;">0 sats</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;">
+          <span>Fee:</span>
+          <span id="feeAmount" style="font-weight:bold;">0 sats</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;padding-top:0.3rem;border-top:1px solid #ddd;">
+          <span>Remaining:</span>
+          <span id="availableBalance" style="font-weight:bold;color:#2196F3;">0 sats</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- fee label for no‑change mode -->
+    <div id="feeCalc" style="margin-top:0.5rem;color:#555;display:none;"></div>
+
+    <!-- keep existing Change Address block -->
+    <div id="changeAddrGroup">
+      <label>Change Address (must match network)</label>
+      <input type="text" id="changeAddress" placeholder="tb1q...">
+    </div>
+
+    <div style="display: flex; gap: 0.5rem;">
+      <button id="createPsbt" style="flex: 1;">Create PSBT</button>
+      <button id="clearButton" style="width: auto; padding: 0.5rem 1rem;">Clear</button>
+    </div>
+    <div id="psbtDisplay" style="margin-top: 1rem; display: none;">
+      <label>PSBT (Base64) - Copy this to your wallet:</label>
+      <textarea id="psbtBase64" readonly rows="6" style="font-family: monospace; font-size: 0.9rem;"></textarea>
+      <div style="display: flex; gap: 0.5rem; margin-top: 0.5rem;">
+        <button id="copyPsbtButton" style="width: auto; padding: 0.5rem 1rem;">Copy to Clipboard</button>
+        <button id="downloadPsbtButton" style="width: auto; padding: 0.5rem 1rem;">Download PSBT File</button>
+      </div>
+    </div>
+  </section>
+
+  <script type="module">
+    import { Buffer } from 'https://esm.sh/buffer@6.0.3?target=es2022';
+    window.Buffer = Buffer;
+    import * as bitcoin from 'https://esm.sh/bitcoinjs-lib@7.0.0-rc.0';
+    import * as ecc from 'https://cdn.jsdelivr.net/npm/@bitcoin-js/tiny-secp256k1-asmjs@2.2.3/+esm';
+    bitcoin.initEccLib(ecc);
+
+    function getSelectedNetwork() {
+      const net = document.getElementById('network').value;
+      if (net === 'mainnet') return bitcoin.networks.bitcoin;
+      if (net === 'testnet') return bitcoin.networks.testnet;
+      if (net === 'regtest') return {
+        messagePrefix: '\x18Bitcoin Signed Message:\n',
+        bech32: 'bcrt',
+        bip32: {
+          public: 0x043587cf,
+          private: 0x04358394,
+        },
+        pubKeyHash: 0x6f,
+        scriptHash: 0xc4,
+        wif: 0xef,
+      };
+    }
+
+    function validateBitcoinAddress(address, network) {
+      try {
+        // Base58 (P2PKH or P2SH)
+        const decoded = bitcoin.address.fromBase58Check(address);
+        if (
+          (decoded.version === network.pubKeyHash || decoded.version === network.scriptHash)
+        ) {
+          return true;
+        }
+      } catch (e) {}
+
+      try {
+        const { prefix, version } = bitcoin.address.fromBech32(address);
+        if (
+          prefix === network.bech32 &&
+          (version === 0 || version === 1)
+        ) {
+          return true;
+        }
+      } catch (e) {}
+
+      return false;
+    }
+
+    function validateScriptPubKey(hex, network) {
+      try {
+        const script = hexToBytes(hex);              // ← your helper
+        const addr   = bitcoin.address.fromOutputScript(script, network);
+        return validateBitcoinAddress(addr, network); // ← the function you kept
+      } catch (_) {
+        return false; // not a recognised standard script
+      }
+    }
+
+
+    function addInput(_, txid = '', vout = '', value = '', scriptPubKey = '') {
+      const div = document.createElement('div');
+      div.setAttribute('data-utxo', '');
+      div.style.marginBottom = '1rem';
+
+      div.innerHTML = `
+        <!-- Row 1 : txid + delete -->
+        <div class="row">
+          <input class="grow" placeholder="txid" value="${txid}">
+          <button type="button" class="remove">✕</button>
+        </div>
+
+        <!-- Row 2 : vout + value -->
+        <div class="row" style="margin-top:0.4rem;">
+          <input placeholder="vout"  value="${vout}"  style="width:80px;">
+          <input placeholder="value (sats)" value="${value}" style="width:110px;">
+        </div>
+
+        <!-- scriptPubKey + decoded label -->
+        <div class="row" style="margin-top:0.4rem;">
+          <input class="grow script-input" placeholder="scriptPubKey (hex)" value="${scriptPubKey}">
+        </div>
+        <div class="script-label" style="font-size:0.85rem;color:#555;margin-top:0.2rem;">
+          Address: <span>-</span>
+        </div>
+      `;
+
+      document.getElementById('utxoContainer').appendChild(div);
+
+      // delete button handler
+      div.querySelector('.remove').addEventListener('click', () => {
+        div.remove();
+        updateFeeCalc();        // update balance and fee
+      });
+
+      // live script validation
+      const scriptInput = div.querySelector('.script-input');
+      const labelSpan   = div.querySelector('.script-label span');
+      const updateLabel = () => {
+        const net  = getSelectedNetwork();
+        const addr = decodeAddressFromScript(scriptInput.value.trim(), net);
+        labelSpan.textContent = addr ? addr : 'Invalid scriptPubKey';
+        colourField(scriptInput, !!addr);
+        updateFeeCalc();        // update balance and fee
+      };
+      scriptInput.addEventListener('input', updateLabel);
+      updateLabel();
+
+      // Also update on value input changes
+      const valueInput = div.querySelectorAll('input')[2]; // value input
+      valueInput.addEventListener('input', updateFeeCalc);
+    }
+
+
+
+    function addOutput(_, address = '', value = '') {
+      const div = document.createElement('div');
+      div.setAttribute('data-output', '');
+      div.style.marginBottom = '1rem';
+
+      div.innerHTML = `
+        <div class="row">
+          <input class="grow output-address" placeholder="address" value="${address}">
+          <input placeholder="value (sats)" value="${value}" style="width:110px;">
+          <button type="button" class="remove" onclick="this.closest('[data-output]').remove(); updateFeeCalc();">✕</button>
+        </div>
+      `;
+
+      document.getElementById('outputContainer').appendChild(div);
+
+      const addrInput = div.querySelector('.output-address');
+      // const validate  = () => {
+      //   const net = getSelectedNetwork();
+      //   colourField(addrInput, isValid);
+      // };
+      addrInput.addEventListener('input', () => {
+        const net     = getSelectedNetwork();
+        const isValid = validateBitcoinAddress(addrInput.value.trim(), net);
+        colourField(addrInput, isValid);
+      });
+
+      // Update balance on value changes
+      const valueInput = div.querySelectorAll('input')[1];
+      valueInput.addEventListener('input', updateFeeCalc);
+
+      updateFeeCalc();   // update balance and fee
+
+    }
+
+    function colourField(el, isValid) {
+      const empty = el.value.trim() === '';
+      el.style.borderColor = empty ? '#ccc'          // neutral for empty
+                                  : (isValid ? 'green' : 'red');
+    }
+
+
+    // returns address string, or null if script is unknown / wrong network
+    function decodeAddressFromScript(hex, network) {
+      try {
+        // 1. try the built‑in decoder for non‑Taproot scripts
+        const script = hexToBytes(hex);
+        return bitcoin.address.fromOutputScript(script, network);
+      } catch (e) {
+        /* fall through */}
+      
+      // 2. manual Taproot detection  (OP_1 0x20 <32‑byte‑pubkey>)
+      try {
+        const bytes = hexToBytes(hex);
+        if (bytes.length === 34 && bytes[0] === 0x51 && bytes[1] === 0x20) {
+          const pubkey = bytes.slice(2);          // 32‑byte x‑only key
+          return bitcoin.address.toBech32(pubkey, 1, network.bech32);  // bech32m
+        }
+      } catch {_/* ignore */ }
+
+      return null;   // unknown or wrong‑network script
+    }
+
+
+    // re‑validate all scriptPubKey fields when the user changes network
+    function refreshAllScriptLabels() {
+      document.querySelectorAll('.script-input').forEach(input =>
+        input.dispatchEvent(new Event('input'))
+      );
+      validateChangeAddr();      // <‑‑ add this line
+    }
+
+    function estimateVirtualSize(psbt) {
+      // Rough vsize estimate: base size + witness overhead.
+      // This assumes SegWit P2WPKH inputs and standard outputs.
+      const inputCount = psbt.data.inputs.length;
+      const outputCount = psbt.data.outputs.length;
+
+      const baseSize = 10 + inputCount * 41 + outputCount * 34;
+      const witnessSize = inputCount * 107; // Approx for P2WPKH
+      const totalSize = baseSize + witnessSize;
+
+      return Math.ceil((3 * baseSize + witnessSize) / 4); // vsize formula
+    }
+
+
+    function hexToBytes(hex) {
+      if (!hex || typeof hex !== 'string') return new Uint8Array();
+      if (hex.length % 2 !== 0) throw new Error('Invalid hex string');
+      const bytes = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+      }
+      return bytes;
+    }
+
+    function createPsbtFromInputs(utxos, outputs, fee, changeAddress, opReturnData) {
+      const network = getSelectedNetwork();
+      const psbt    = new bitcoin.Psbt({ network });
+
+      // ---------------- add inputs ----------------
+      let totalInput = 0;
+      for (const u of utxos) {
+        psbt.addInput({
+          hash:      u.txid,
+          index:     u.vout,
+          sequence:  0xfffffffd,               // RBF
+          witnessUtxo: {
+            script: hexToBytes(u.scriptPubKey),
+            value:  BigInt(u.value),
+          },
+        });
+        totalInput += u.value;
+      }
+
+      // ---------------- add outputs ----------------
+      let totalOutput = 0;
+      for (const o of outputs) {
+        psbt.addOutput({
+          address: o.address,
+          value:   BigInt(o.value),
+        });
+        totalOutput += o.value;
+      }
+
+      // ---------------- change logic ----------------
+      const wantsChange = changeAddress && changeAddress.trim() !== '';
+
+      if (wantsChange) {
+        // unchanged
+        const changeValue = totalInput - totalOutput - fee;
+        if (changeValue < 0)
+          throw new Error('Outputs + fee exceed total input!');
+        if (changeValue > 0) {
+          psbt.addOutput({ address: changeAddress, value: BigInt(changeValue) });
+        }
+      } else {
+        // no change output; fee = totalInput − totalOutput
+        const delta = totalInput - totalOutput;
+        if (delta < 0)
+          throw new Error('Outputs exceed total input (no change addr).');
+        // delta > 0 is allowed and becomes the tx fee
+      }
+
+      // ---------------- add OP_RETURN output (always last) ----------------
+      if (opReturnData) {
+        const opReturnScript = bitcoin.script.compile([
+          bitcoin.opcodes.OP_RETURN,
+          opReturnData
+        ]);
+        psbt.addOutput({
+          script: opReturnScript,
+          value: BigInt(0),
+        });
+      }
+
+
+      return psbt;
+    }
+
+
+    function downloadPsbt(psbt) {
+      const blob = new Blob([psbt.toBuffer()], { type: 'application/octet-stream' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'unsigned.psbt';
+      link.click();
+    }
+
+    document.getElementById('createPsbt').onclick = () => {
+      try {
+        const utxos = Array.from(document.getElementById('utxoContainer').children).map(row => {
+          const [txidInput, voutInput, valueInput, scriptInput] = row.querySelectorAll('input');
+          return {
+            txid: txidInput.value.trim(),
+            vout: parseInt(voutInput.value),
+            value: parseInt(valueInput.value),
+            scriptPubKey: scriptInput.value.trim(),
+          };
+        });
+        const outputs = Array.from(document.getElementById('outputContainer').children).map(row => {
+          const [addressInput, valueInput] = row.querySelectorAll('input');
+          return {
+            address: addressInput.value.trim(),
+            value: parseInt(valueInput.value),
+          };
+        });
+
+        const useChange   = includeChange.checked;
+        const feeRate     = parseFloat(document.getElementById('feeRate').value);
+        const changeAddr  = document.getElementById('changeAddress').value.trim();
+        const net         = getSelectedNetwork();
+
+        // OP_RETURN handling ---------------------------------
+        let opReturnData = null;
+        if (document.getElementById('includeOpReturn').checked) {
+          const message = document.getElementById('opReturnMessage').value.trim();
+          if (!message) return alert('Enter an OP_RETURN message.');
+
+          if (message.startsWith('0x')) {
+            // Hex input
+            const hexData = message.slice(2);
+            if (!/^[0-9a-fA-F]*$/.test(hexData)) return alert('Invalid hex data.');
+            opReturnData = Buffer.from(hexData, 'hex');
+          } else {
+            // Text input
+            opReturnData = Buffer.from(message, 'utf8');
+          }
+
+          if (opReturnData.length > 80) return alert('OP_RETURN data exceeds 80 bytes.');
+        }
+
+        // Basic validations ----------------------------------
+        if (useChange) {
+          if (!feeRate || feeRate <= 0)       return alert('Enter a fee‑rate.');
+          if (!validateBitcoinAddress(changeAddr, net))
+            return alert('Invalid change address.');
+        }
+
+        // Build PSBT -----------------------------------------
+        let psbt, fee;
+        if (useChange) {
+          // size‑based fee
+          const tmp   = createPsbtFromInputs(utxos, outputs, 0, changeAddr, opReturnData);
+          const vsize = estimateVirtualSize(tmp);
+          fee         = Math.ceil(feeRate * vsize);
+          psbt        = createPsbtFromInputs(utxos, outputs, fee, changeAddr, opReturnData);
+        } else {
+          // fee = inputs – outputs, no change output
+          const totalIn  = utxos.reduce((s,u)=>s+u.value, 0);
+          const totalOut = outputs.reduce((s,o)=>s+o.value, 0);
+          fee            = totalIn - totalOut;
+          if (fee < 0) return alert('Outputs exceed inputs!');
+          psbt           = createPsbtFromInputs(utxos, outputs, 0, '', opReturnData); // no change addr
+          feeCalc.textContent = `Transaction fee: ${fee} sats`;
+        }
+
+        // Display PSBT in base64 format
+        const psbtBase64 = psbt.toBase64();
+        document.getElementById('psbtBase64').value = psbtBase64;
+        document.getElementById('psbtDisplay').style.display = 'block';
+
+        // Store PSBT for download button
+        window.currentPsbt = psbt;
+      } catch (e) {
+        alert('Error creating PSBT: ' + e.message);
+      }
+    };
+
+
+    const addInputButton = document.getElementById('addInputButton');
+    addInputButton.addEventListener('click', addInput);
+    const addOutputButton = document.getElementById('addOutputButton');
+    addOutputButton.addEventListener('click', addOutput);
+
+    // Copy PSBT to clipboard
+    document.getElementById('copyPsbtButton').onclick = () => {
+      const psbtText = document.getElementById('psbtBase64');
+      psbtText.select();
+      navigator.clipboard.writeText(psbtText.value).then(() => {
+        const btn = document.getElementById('copyPsbtButton');
+        const originalText = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => btn.textContent = originalText, 2000);
+      }).catch(err => alert('Failed to copy: ' + err));
+    };
+
+    // Download PSBT file
+    document.getElementById('downloadPsbtButton').onclick = () => {
+      if (window.currentPsbt) {
+        downloadPsbt(window.currentPsbt);
+      }
+    };
+
+    // Clear button - reset everything
+    document.getElementById('clearButton').onclick = () => {
+      // Clear all inputs
+      document.getElementById('utxoContainer').innerHTML = '';
+      document.getElementById('outputContainer').innerHTML = '';
+
+      // Reset fee rate and change address
+      document.getElementById('feeRate').value = '';
+      document.getElementById('changeAddress').value = '';
+
+      // Reset OP_RETURN
+      document.getElementById('includeOpReturn').checked = false;
+      document.getElementById('opReturnMessage').value = '';
+      document.getElementById('opReturnGroup').style.display = 'none';
+
+      // Hide PSBT display
+      document.getElementById('psbtDisplay').style.display = 'none';
+      document.getElementById('psbtBase64').value = '';
+
+      // Clear stored PSBT
+      window.currentPsbt = null;
+
+      // Re-add default input and output
+      addInput();
+      addOutput();
+
+      // Update fee calculation
+      updateFeeCalc();
+    };
+
+    // live‑validate change address like output addresses
+    const changeAddrInput = document.getElementById('changeAddress');
+
+    function validateChangeAddr() {
+      const net  = getSelectedNetwork();
+      const ok   = validateBitcoinAddress(changeAddrInput.value.trim(), net);
+      colourField(changeAddrInput, ok);
+    }
+
+    changeAddrInput.addEventListener('input', validateChangeAddr);
+    validateChangeAddr();        // run once at load
+
+
+    document.getElementById('network').addEventListener('change', refreshAllScriptLabels);
+
+    new Sortable(document.getElementById('utxoContainer'), {
+      animation: 150,
+      handle: null, // you can set to a CSS class if you want a drag handle
+      ghostClass: 'sortable-ghost'
+    });
+
+    new Sortable(document.getElementById('outputContainer'), {
+      animation: 150,
+      handle: null,
+      ghostClass: 'sortable-ghost'
+    });
+    
+    function updateFeeCalc() {
+      const useChange  = includeChange.checked;
+      const net        = getSelectedNetwork();
+      const feeRateSat = parseFloat(document.getElementById('feeRate').value) || 0;
+
+      // gather current inputs / outputs -----------------------
+      const utxos = Array.from(document.querySelectorAll('[data-utxo]')).map(r => {
+        const [txidI, voutI, valI, scriptI] = r.querySelectorAll('input');
+        return { txid:txidI.value, vout:+voutI.value, value:+valI.value, scriptPubKey:scriptI.value };
+      });
+      const outs  = Array.from(document.querySelectorAll('[data-output]')).map(r => {
+        const [addrI, valI] = r.querySelectorAll('input');
+        return { address:addrI.value, value:+valI.value };
+      });
+
+      // Calculate fee and remaining balance --------------------
+      const totalIn  = utxos.reduce((s,u)=>s+(u.value||0), 0);
+      const totalOut = outs.reduce((s,o)=>s+(o.value||0), 0);
+
+      let fee = 0;
+      let remaining = 0;
+      let feeText = '';
+
+      if (useChange) {
+        if (!feeRateSat) {
+          feeText = '(enter fee‑rate to estimate fee)';
+          remaining = totalIn - totalOut;
+        } else {
+          // build temp PSBT (fee=0) to get vbytes
+          try {
+            const changeAddr = document.getElementById('changeAddress').value.trim();
+            const tmpPsbt    = createPsbtFromInputs(utxos, outs, 0, changeAddr);
+            const vbytes     = estimateVirtualSize(tmpPsbt);
+            fee              = Math.ceil(feeRateSat * vbytes);
+            remaining        = totalIn - totalOut - fee;
+            feeText          = `Estimated fee: ${fee} sats (${vbytes} vB)`;
+          } catch {
+            feeText = '(unable to estimate – check values)';
+            remaining = totalIn - totalOut;
+          }
+        }
+      } else {
+        fee = totalIn - totalOut;
+        remaining = 0; // No change output, so nothing remaining
+        feeText = fee >= 0 ? `Transaction fee: ${fee} sats`
+                           : 'Outputs exceed inputs!';
+      }
+
+      // Update balance tracker ---------------------------------
+      document.getElementById('totalInputs').textContent = `${totalIn.toLocaleString()} sats`;
+      document.getElementById('totalOutputs').textContent = `${totalOut.toLocaleString()} sats`;
+      document.getElementById('feeAmount').textContent = `${fee.toLocaleString()} sats`;
+      document.getElementById('availableBalance').textContent = `${remaining.toLocaleString()} sats`;
+      document.getElementById('availableBalance').style.color = remaining >= 0 ? '#2196F3' : '#f44336';
+
+      feeCalc.textContent = feeText;
+      feeCalc.style.display = feeText ? '' : 'none';
+    }
+    window.updateFeeCalc = updateFeeCalc;   // make it global for inline handlers
+
+    function toggleChangeMode() {
+      const on  = includeChange.checked;
+      feeRateGroup.style.display    = on ? '' : 'none';
+      changeAddrGroup.style.display = on ? '' : 'none';
+      feeCalc.style.display         = on ? 'none' : '';
+      if (on) feeCalc.textContent   = '';          // clear old text
+      updateFeeCalc();
+    }
+    const includeChange   = document.getElementById('includeChange');
+    const feeRateGroup    = document.getElementById('feeRateGroup');
+    const changeAddrGroup = document.getElementById('changeAddrGroup');
+    const feeCalc         = document.getElementById('feeCalc');
+    includeChange.addEventListener('change', toggleChangeMode);
+    toggleChangeMode();          // run once at load
+
+    // Toggle OP_RETURN section
+    document.getElementById('includeOpReturn').addEventListener('change', (e) => {
+      document.getElementById('opReturnGroup').style.display = e.target.checked ? '' : 'none';
+    });
+  
+    document.getElementById('utxoContainer')
+        .addEventListener('input', updateFeeCalc);
+    document.getElementById('outputContainer')
+            .addEventListener('input', updateFeeCalc);
+    document.getElementById('feeRate')
+        .addEventListener('input', updateFeeCalc);
+    document.getElementById('changeAddress')
+        .addEventListener('input', updateFeeCalc);
+
+
+
+
+
+    addInput();
+    addOutput();
+  </script>
+</body>
+</html>
